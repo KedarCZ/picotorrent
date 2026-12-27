@@ -4,7 +4,7 @@
 
 Unofficial fork of PicoTorrent with the following changes:
 
-- "Last upload" / "Last download" no longer show "-" after a Windows restart
+- "Last upload" / "Last download" no longer show "-" after a program restart
 - No lag or flickering when scrolling the torrent list
 - Restarting after a settings change no longer fails
 - New "Dark" theme option
