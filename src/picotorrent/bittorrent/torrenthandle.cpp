@@ -334,8 +334,8 @@ std::unique_ptr<TorrentStatus> TorrentHandle::Update(lt::torrent_status const& t
     nts.forced = (!(ts.flags & lt::torrent_flags::paused) && !(ts.flags & lt::torrent_flags::auto_managed));
     nts.infoHash = hash.str();
     nts.labelName = m_labelName;
-    nts.lastDownload = ts.last_download.time_since_epoch().count() > 0 ? std::chrono::seconds(lt::total_seconds(lt::clock_type::now() - ts.last_download)) : std::chrono::seconds(-1);
-    nts.lastUpload = ts.last_upload.time_since_epoch().count() > 0 ? std::chrono::seconds(lt::total_seconds(lt::clock_type::now() - ts.last_upload)) : std::chrono::seconds(-1);
+    nts.lastDownload = ts.last_download.time_since_epoch().count() != 0 ? std::chrono::seconds(lt::total_seconds(lt::clock_type::now() - ts.last_download)) : std::chrono::seconds(-1);
+    nts.lastUpload = ts.last_upload.time_since_epoch().count() != 0 ? std::chrono::seconds(lt::total_seconds(lt::clock_type::now() - ts.last_upload)) : std::chrono::seconds(-1);
     nts.name = ts.name.empty() ? nts.infoHash : ts.name;
     nts.paused = (m_th->flags() & lt::torrent_flags::paused) == lt::torrent_flags::paused;
     nts.peersCurrent = ts.num_peers - ts.num_seeds;

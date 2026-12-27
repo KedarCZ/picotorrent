@@ -1,0 +1,33 @@
+diff --git a/scripts/cmake/vcpkg_fixup_pkgconfig.cmake b/scripts/cmake/vcpkg_fixup_pkgconfig.cmake
+index 299c1e402e..7a0ada671d 100644
+--- a/scripts/cmake/vcpkg_fixup_pkgconfig.cmake
++++ b/scripts/cmake/vcpkg_fixup_pkgconfig.cmake
+@@ -199,7 +199,7 @@ function(vcpkg_fixup_pkgconfig)
+             file(WRITE "${file}" "${contents}")
+         endforeach()
+ 
+-        if(NOT arg_SKIP_CHECK) # The check can only run after all files have been corrected!
++        if(FALSE) # PATCH: skip pkg-config check (old MSYS2 packages no longer exist)
+             vcpkg_find_acquire_program(PKGCONFIG)
+             debug_message("Using pkg-config from: ${PKGCONFIG}")
+             foreach(file IN LISTS "arg_${config}_FILES")
+diff --git a/scripts/vcpkgTools.xml b/scripts/vcpkgTools.xml
+index 32778c7337..853faaba79 100644
+--- a/scripts/vcpkgTools.xml
++++ b/scripts/vcpkgTools.xml
+@@ -145,11 +145,11 @@
+         <archiveName>7z2107-x64.msi</archiveName>
+     </tool>
+     <tool name="7zip" os="windows">
+-        <version>21.07</version>
++        <version>24.06</version>
+         <exeRelativePath>7za.exe</exeRelativePath>
+-        <url>https://www.7-zip.org/a/7z2107-extra.7z</url>
+-        <sha512>648d894940bcc29951752d7a8fd18c770ee8d4fd944e17f1a52588e51ca8f58375ba48514538f2e1387786fd812bb86f75fd6bdd0892685cdcafb2989942c848</sha512>
+-        <archiveName>7z2107-extra.7z</archiveName>
++        <url>https://github.com/ip7z/7zip/releases/download/24.06/7z2406-extra.7z</url>
++        <sha512>6b88a761f7cc8b8affc074b24750bcdc65cc3ab18d127c8bfdd1eca953d43e21558eb1137c4b934689990564d7d24cf14e249a773dc1e5ddb7316b10d73682f8</sha512>
++        <archiveName>7z2406-extra.7z</archiveName>
+      </tool>
+     <tool name="aria2" os="windows">
+         <version>1.35.0</version>

@@ -185,18 +185,19 @@ bool Environment::IsInstalled()
         return false;
     }
 
-    TCHAR installDirectory[MAX_PATH];
-    DWORD bufSize = MAX_PATH;
+    TCHAR installDirectory[MAX_PATH] = { 0 };
+    DWORD bufSize = sizeof(installDirectory) - sizeof(TCHAR); // size in BYTES, keep room for a terminator
 
+    DWORD valueType = 0;
     lStatus = RegQueryValueEx(
         hKey,
         L"InstallDirectory",
         NULL,
-        NULL,
+        &valueType,
         (LPBYTE)installDirectory,
         &bufSize);
 
-    if (lStatus != ERROR_SUCCESS)
+    if (lStatus != ERROR_SUCCESS || valueType != REG_SZ)
     {
         if (hKey != NULL) { RegCloseKey(hKey); }
         return false;
@@ -208,7 +209,7 @@ bool Environment::IsInstalled()
     TCHAR installedFile[MAX_PATH];
     PathCombine(installedFile, installDirectory, TEXT("PicoTorrent.exe"));
 
-    if (StrCmp(currentLocation, installedFile) == 0)
+    if (StrCmpI(currentLocation, installedFile) == 0) // Windows paths are case-insensitive
     {
         if (hKey != NULL) { RegCloseKey(hKey); }
         return true;

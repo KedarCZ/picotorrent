@@ -21,7 +21,11 @@ bool ApplicationOptionsConnection::OnExecute(const wxString&, const void *data, 
 {
     std::string textData = GetTextFromData(data, size, format);
 
-    m_frame->GetEventHandler()->CallAfter([this, textData]()
+    // Do not capture `this`: the client disconnects right after Execute(), which
+    // destroys this connection object before the deferred lambda runs.
+    pt::UI::MainFrame* frame = m_frame;
+
+    frame->GetEventHandler()->CallAfter([frame, textData]()
         {
             json j;
             pt::CommandLineOptions options;
@@ -40,16 +44,19 @@ bool ApplicationOptionsConnection::OnExecute(const wxString&, const void *data, 
                 return;
             }
 
-            m_frame->MSWGetTaskBarButton()->Show();
-
-            if (m_frame->IsIconized())
+            if (auto* button = frame->MSWGetTaskBarButton())
             {
-                m_frame->Restore();
+                button->Show();
             }
 
-            m_frame->Raise();
-            m_frame->Show();
-            m_frame->HandleParams(options);
+            if (frame->IsIconized())
+            {
+                frame->Restore();
+            }
+
+            frame->Raise();
+            frame->Show();
+            frame->HandleParams(options);
         });
 
     return true;

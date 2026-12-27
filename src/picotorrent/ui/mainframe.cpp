@@ -437,20 +437,28 @@ void MainFrame::AddTorrents(std::vector<lt::add_torrent_params>& params, bool us
                 continue;
             }
 
-            std::regex re(label.applyFilter, std::regex_constants::ECMAScript | std::regex_constants::icase);
-            
-            if (std::regex_search(name, re))
+            try
             {
-                // we have a match
-                our->labelId = label.id;
+                std::regex re(label.applyFilter, std::regex_constants::ECMAScript | std::regex_constants::icase);
 
-                if (label.savePath.size() > 0
-                    && label.savePathEnabled)
+                if (std::regex_search(name, re))
                 {
-                    p.save_path = label.savePath;
-                }
+                    // we have a match
+                    our->labelId = label.id;
 
-                break;
+                    if (label.savePath.size() > 0
+                        && label.savePathEnabled)
+                    {
+                        p.save_path = label.savePath;
+                    }
+
+                    break;
+                }
+            }
+            catch (std::regex_error const& ex)
+            {
+                // a user supplied pattern must never take the application down
+                BOOST_LOG_TRIVIAL(warning) << "Invalid label filter '" << label.applyFilter << "': " << ex.what();
             }
         }
     }
@@ -675,7 +683,7 @@ void MainFrame::OnClose(wxCloseEvent& evt)
         && m_cfg->Get<bool>("close_to_notification_area").value())
     {
         Hide();
-        MSWGetTaskBarButton()->Hide();
+        if (auto* tbb = MSWGetTaskBarButton()) { tbb->Hide(); }
     }
     else
     {
@@ -754,13 +762,13 @@ void MainFrame::OnIconize(wxIconizeEvent& ev)
         && m_cfg->Get<bool>("show_in_notification_area").value()
         && m_cfg->Get<bool>("minimize_to_notification_area").value())
     {
-        MSWGetTaskBarButton()->Hide();
+        if (auto* tbb = MSWGetTaskBarButton()) { tbb->Hide(); }
     }
 }
 
 void MainFrame::OnTaskBarLeftDown(wxTaskBarIconEvent&)
 {
-    this->MSWGetTaskBarButton()->Show();
+    if (auto* tbb = MSWGetTaskBarButton()) { tbb->Show(); }
 
     if (this->IsIconized())
     {
@@ -784,7 +792,8 @@ void MainFrame::OnViewPreferences(wxCommandEvent&)
             GetModuleFileName(NULL, path, ARRAYSIZE(path));
 
             std::wstringstream proc;
-            proc << path << L" --wait-for-pid=" << std::to_wstring(GetCurrentProcessId());
+            // quote the path: it usually contains spaces ("C:\\Program Files\\...")
+            proc << L"\"" << path << L"\" --wait-for-pid=" << std::to_wstring(GetCurrentProcessId());
 
             wxExecute(proc.str(), wxEXEC_ASYNC);
             Close(true);

@@ -22,6 +22,9 @@
 #include <wx/wfstream.h>
 #include <wx/zipstrm.h>
 
+#include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <regex>
 #include <sstream>
 #include <thread>
@@ -232,7 +235,11 @@ static lt::settings_pack getSettingsPack(std::shared_ptr<pt::Core::Configuration
     // Calculate peer id
     semver::version v(pt::BuildInfo::version());
     std::stringstream peer_id;
-    peer_id << "-PI" << v.getMajor() << std::setfill('0') << std::setw(2) << v.getMinor() << v.getPatch() << "-";
+    // Azureus-style fingerprint: 1 digit major, 2 digits minor, 1 digit patch.
+    // Clamp so versions like 0.15.10 do not produce a malformed peer id.
+    peer_id << "-PI" << std::min<int>(v.getMajor(), 9)
+        << std::setfill('0') << std::setw(2) << std::min<int>(v.getMinor(), 99)
+        << std::min<int>(v.getPatch(), 9) << "-";
 
     settings.set_str(lt::settings_pack::user_agent, user_agent.str());
     settings.set_str(lt::settings_pack::peer_fingerprint, peer_id.str());
@@ -258,37 +265,43 @@ static lt::settings_pack getSettingsPack(std::shared_ptr<pt::Core::Configuration
 bool ParseIPv4Address(std::string const& input, lt::address& output)
 {
     // make 001.002.123.020 -> 1.2.123.20
+    // Strict: exactly four decimal octets, each 0-255.
 
-    try
+    boost::asio::ip::address_v4::bytes_type bytes;
+    size_t off = 0;
+
+    for (size_t i = 0; i < bytes.size(); i++)
     {
-        boost::asio::ip::address_v4::bytes_type bytes;
+        size_t pos = input.find('.', off);
+        bool last = (i == bytes.size() - 1);
 
-        size_t off = 0;
-        size_t pos = input.find_first_of('.');
-
-        for (size_t i = 0; i < bytes.size(); i++)
+        if (last != (pos == std::string::npos))
         {
-            bytes[i] = (unsigned char)std::stoi(input.substr(off, pos - off));
-
-            if (pos == std::string::npos)
-            {
-                break;
-            }
-
-            off = pos + 1;
-            pos = input.find_first_of('.', off);
+            // too few or too many octets
+            return false;
         }
 
-        output = lt::address_v4(bytes);
+        std::string part = input.substr(off, last ? std::string::npos : pos - off);
 
-        return true;
-    }
-    catch (std::exception const& ex)
-    {
-        BOOST_LOG_TRIVIAL(error) << "Failed to parse IPv4 address from string " << input << ": " << ex.what();
+        if (part.empty() || part.size() > 3
+            || !std::all_of(part.begin(), part.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
+        {
+            return false;
+        }
+
+        int value = std::stoi(part);
+
+        if (value > 255)
+        {
+            return false;
+        }
+
+        bytes[i] = static_cast<unsigned char>(value);
+        off = pos + 1;
     }
 
-    return false;
+    output = lt::address_v4(bytes);
+    return true;
 }
 
 Session::Session(wxEvtHandler* parent, std::shared_ptr<pt::Core::Database> db, std::shared_ptr<pt::Core::Configuration> cfg, std::shared_ptr<pt::Core::Environment> env)
@@ -312,6 +325,15 @@ Session::Session(wxEvtHandler* parent, std::shared_ptr<pt::Core::Database> db, s
             ipf.add_rule(
                 boost::asio::ip::make_address_v4("0.0.0.0"),
                 boost::asio::ip::make_address_v4("255.255.255.255"),
+                lt::ip_filter::blocked);
+
+            // Also block IPv6 until the filter is ready, otherwise v6 peers
+            // would bypass the filter while it is loading.
+            boost::asio::ip::address_v6::bytes_type v6max;
+            v6max.fill(0xff);
+            ipf.add_rule(
+                boost::asio::ip::address_v6::any(),
+                boost::asio::ip::address_v6(v6max),
                 lt::ip_filter::blocked);
 
             m_filterLoader = std::thread(
@@ -389,7 +411,17 @@ void Session::AddMetadataSearch(std::vector<libtorrent::info_hash_t> const& hash
     // we add the torrent with just the info_hash and save_path set, and then
     // track it in our alert loop.
 
-    fs::path tmp = fs::temp_directory_path();
+    // Use a dedicated, empty directory. The search torrents are removed with
+    // delete_files, which must never touch unrelated files in the shared %TEMP%.
+    std::error_code tmpEc;
+    fs::path tmp = fs::temp_directory_path(tmpEc) / L"PicoTorrent" / L"metadata";
+    fs::create_directories(tmp, tmpEc);
+
+    if (tmpEc)
+    {
+        BOOST_LOG_TRIVIAL(error) << "Failed to create metadata search directory: " << tmpEc.message();
+        return;
+    }
 
     for (lt::info_hash_t const& hash : hashes)
     {
@@ -413,7 +445,7 @@ void Session::AddMetadataSearch(std::vector<libtorrent::info_hash_t> const& hash
         params.flags |= lt::torrent_flags::upload_mode;
 
         params.info_hashes = hash;
-        params.save_path = tmp.string();
+        params.save_path = Utils::toStdString(tmp.wstring());
 
         // Track this info hash internally to make sure
         // we do not emit any events for it.
@@ -537,6 +569,19 @@ void Session::OnAlert()
             if (ata->error)
             {
                 BOOST_LOG_TRIVIAL(error) << "Failed to add torrent to session: " << ata->error;
+
+                // We own the AddParams stored in userdata
+                delete ata->params.userdata.get<AddParams>();
+
+                // A failed metadata search must not stay registered, or the
+                // info hash would look "in session" forever.
+                lt::info_hash_t failedSearch;
+                if (IsSearching(ata->params.info_hashes, failedSearch)
+                    && m_metadataRemoving.count(failedSearch) == 0)
+                {
+                    m_metadataSearches.erase(failedSearch);
+                }
+
                 continue;
             }
 
@@ -578,6 +623,8 @@ void Session::OnAlert()
                     | lt::torrent_handle::save_info_dict);
             }
 
+            delete add; // owned by us; allocated with new in MainFrame / LoadTorrents
+
             // Announce it to the world
             wxCommandEvent torrentAdded(ptEVT_TORRENT_ADDED);
             torrentAdded.SetClientData(handle);
@@ -590,10 +637,13 @@ void Session::OnAlert()
         {
             lt::file_error_alert* fea = lt::alert_cast<lt::file_error_alert>(alert);
 
-            auto torrent = m_torrents.at(fea->handle.info_hashes());
+            BOOST_LOG_TRIVIAL(warning) << "File error: " << alert->message();
+
+            auto it = m_torrents.find(fea->handle.info_hashes());
+            if (it == m_torrents.end()) { break; } // e.g. a metadata search torrent
 
             TorrentsUpdatedEvent evtUpdated(ptEVT_TORRENTS_UPDATED);
-            evtUpdated.SetData({ torrent });
+            evtUpdated.SetData({ it->second });
             wxPostEvent(m_parent, evtUpdated);
 
             break;
@@ -713,7 +763,10 @@ void Session::OnAlert()
                     stats.totalWantedDone += status.total_wanted_done;
                 }
 
-                auto handle = m_torrents.at(status.info_hashes);
+                auto it = m_torrents.find(status.info_hashes);
+                if (it == m_torrents.end()) { continue; }
+
+                auto handle = it->second;
                 handle->BuildStatus(status);
 
                 handles.push_back(handle);
@@ -772,8 +825,11 @@ void Session::OnAlert()
                 break;
             }
 
+            auto finishedIt = m_torrents.find(ts.info_hashes);
+            if (finishedIt == m_torrents.end()) { break; }
+
             wxCommandEvent evt(ptEVT_TORRENT_FINISHED);
-            evt.SetClientData(m_torrents.at(ts.info_hashes));
+            evt.SetClientData(finishedIt->second);
             wxPostEvent(m_parent, evt);
 
             if (auto shouldMove = m_cfg->Get<bool>("move_completed_downloads"))
@@ -785,12 +841,12 @@ void Session::OnAlert()
 
                     if (onlyFromDefault.has_value()
                         && onlyFromDefault.value()
-                        && ts.save_path != m_cfg->Get<std::string>("default_save_path").value())
+                        && ts.save_path != m_cfg->Get<std::string>("default_save_path").value_or(""))
                     {
                         break;
                     }
 
-                    if (movePath.has_value())
+                    if (movePath.has_value() && !movePath.value().empty())
                     {
                         tfa->handle.move_storage(movePath.value());
                     }
@@ -813,13 +869,22 @@ void Session::OnAlert()
                 break;
             }
 
-            auto handle = m_torrents.at(tra->info_hashes);
+            auto removedIt = m_torrents.find(tra->info_hashes);
+
+            if (removedIt == m_torrents.end())
+            {
+                BOOST_LOG_TRIVIAL(warning) << "Removed alert for unknown torrent " << str(tra->info_hashes);
+                break;
+            }
+
+            auto handle = removedIt->second;
 
             InfoHashEvent evt(ptEVT_TORRENT_REMOVED);
             evt.SetData(tra->info_hashes);
             wxPostEvent(m_parent, evt);
 
             m_torrents.erase(tra->info_hashes);
+            m_pauseAfterRecheck.erase(tra->info_hashes);
 
             std::vector<std::string> statements =
             {
@@ -835,8 +900,10 @@ void Session::OnAlert()
                 stmt->Execute();
             }
 
-            // TODO: check if corrrect
-            delete handle;
+            // Events carrying this raw pointer may still be queued for the parent
+            // window. Queue the delete on the same handler so it runs after all
+            // of them (wx pending events of one handler are processed in order).
+            m_parent->CallAfter([handle]() { delete handle; });
 
             break;
         }
@@ -910,31 +977,39 @@ void Session::LoadIPFilter(std::string const& path)
 
     BOOST_LOG_TRIVIAL(info) << "Loading IP filter from " << path.c_str();
 
-    wxFileInputStream fileStream(path);
+    // path is UTF-8; wxString(std::string) would use the current ANSI locale
+    wxFileInputStream fileStream(wxString::FromUTF8(path.c_str()));
+
+    if (!fileStream.IsOk())
+    {
+        BOOST_LOG_TRIVIAL(error) << "Could not open IP filter file " << path.c_str();
+    }
+
     wxZipInputStream zipStream(fileStream);
-    wxZipEntry* entry;
 
     lt::ip_filter ipf;
 
     auto begin = std::chrono::high_resolution_clock::now();
     int rules = 0;
 
-    while (entry = zipStream.GetNextEntry(), entry != nullptr)
+    static const std::regex filter("([\\d\\.]+)\\s*-\\s*([\\d\\.]+)\\s*,\\s*(\\d{1,9}).*",
+        std::regex_constants::ECMAScript | std::regex_constants::icase);
+
+    while (true)
     {
-        wxStringOutputStream out;
+        std::unique_ptr<wxZipEntry> entry(zipStream.GetNextEntry());
+        if (!entry) { break; }
+
+        wxStringOutputStream out(nullptr, wxConvISO8859_1); // IP lists are ASCII; avoid lossy UTF-8 handling
         zipStream.Read(out);
 
-        std::string c = out.GetString().ToStdString();
-
-        std::stringstream ss(c);
+        std::stringstream ss(out.GetString().ToStdString());
         std::string line;
-
-        std::regex filter("([\\d|\\.]+)\\s*-\\s*([\\d|\\.]+)\\s*,\\s*([\\d]+).*",
-            std::regex_constants::ECMAScript | std::regex_constants::icase);
 
         while (std::getline(ss, line))
         {
-            if (line[line.size() - 1] == '\r') line = line.substr(0, line.size() - 1);
+            if (!line.empty() && line.back() == '\r') { line.pop_back(); }
+            if (line.empty()) { continue; }
 
             std::smatch m;
 
@@ -948,7 +1023,7 @@ void Session::LoadIPFilter(std::string const& path)
                 ipf.add_rule(
                     start,
                     end,
-                    stoi(m[3]) <= 127 ? lt::ip_filter::blocked : 0);
+                    std::stoi(m[3]) <= 127 ? lt::ip_filter::blocked : 0);
 
                 rules++;
             }
@@ -957,6 +1032,11 @@ void Session::LoadIPFilter(std::string const& path)
 
     auto end = std::chrono::high_resolution_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::duration<double>>(end - begin).count();
+
+    if (rules == 0)
+    {
+        BOOST_LOG_TRIVIAL(error) << "IP filter " << path.c_str() << " contained no valid rules (it must be a zip archive of eMule-format lists) - the filter will NOT block anything";
+    }
 
     BOOST_LOG_TRIVIAL(info) << "Loaded " << rules << " IP filter rule(s) in " << duration << " seconds";
 
@@ -970,7 +1050,7 @@ void Session::LoadTorrents()
     auto stmt = m_db->CreateStatement("SELECT t.info_hash, tmu.magnet_uri, trd.resume_data, tmu.save_path, IFNULL(t.label_id, -1), lbl.name AS label_name FROM torrent t\n"
         "LEFT JOIN torrent_magnet_uri  tmu ON t.info_hash = tmu.info_hash\n"
         "LEFT JOIN torrent_resume_data trd ON t.info_hash = trd.info_hash\n"
-        "LEFT JOIN label lbl ON t.label_id = t.label_id\n"
+        "LEFT JOIN label lbl ON t.label_id = lbl.id\n"
         "ORDER BY t.queue_position ASC");
 
     while (stmt->Read())
@@ -1000,7 +1080,7 @@ void Session::LoadTorrents()
 
             if (ec)
             {
-                BOOST_LOG_TRIVIAL(warning) << "Failed to decode resume data: " << ec;
+                BOOST_LOG_TRIVIAL(warning) << "Failed to decode resume data for " << info_hash << ": " << ec;
                 continue;
             }
 
@@ -1008,7 +1088,7 @@ void Session::LoadTorrents()
 
             if (ec)
             {
-                BOOST_LOG_TRIVIAL(warning) << "Failed to read resume data: " << ec;
+                BOOST_LOG_TRIVIAL(warning) << "Failed to read resume data for " << info_hash << ": " << ec;
                 continue;
             }
         }
@@ -1053,6 +1133,9 @@ void Session::SaveState()
 void Session::SaveTorrents()
 {
     m_session->pause();
+
+    // One transaction instead of one fsync per torrent
+    m_db->Execute("BEGIN TRANSACTION;");
 
     // Save each torrents resume data
     int numOutstandingResumeData = 0;
@@ -1107,9 +1190,18 @@ void Session::SaveTorrents()
         stmt->Execute();
     }
 
+    // Never hang on exit if libtorrent fails to answer for some torrent
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+
     while (numOutstandingResumeData > 0)
     {
-        lt::alert const* tmp = m_session->wait_for_alert(lt::seconds(10));
+        if (std::chrono::steady_clock::now() > deadline)
+        {
+            BOOST_LOG_TRIVIAL(error) << "Timed out waiting for " << numOutstandingResumeData << " resume data alert(s)";
+            break;
+        }
+
+        lt::alert const* tmp = m_session->wait_for_alert(lt::seconds(1));
         if (tmp == nullptr) { continue; }
 
         std::vector<lt::alert*> alerts;
@@ -1152,6 +1244,8 @@ void Session::SaveTorrents()
             stmt->Execute();
         }
     }
+
+    m_db->Execute("COMMIT;");
 }
 
 void Session::RemoveMetadataHandle(lt::info_hash_t hash)

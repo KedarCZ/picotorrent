@@ -4,7 +4,9 @@
 #include <ShlObj.h>
 #include <Shlwapi.h>
 
+#include <algorithm>
 #include <filesystem>
+#include <stdexcept>
 #include <vector>
 
 #include <boost/log/trivial.hpp>
@@ -26,10 +28,21 @@ static BOOL CALLBACK EnumMigrations(HMODULE hModule, LPCTSTR lpszType, LPTSTR lp
 {
     std::vector<Migration>* migrations = reinterpret_cast<std::vector<Migration>*>(lParam);
 
+    if (IS_INTRESOURCE(lpszName))
+    {
+        // migrations are identified by their (string) name; ignore anything else
+        return TRUE;
+    }
+
     HRSRC rc = FindResource(hModule, lpszName, lpszType);
+    if (rc == NULL) { return TRUE; }
+
     DWORD size = SizeofResource(hModule, rc);
     HGLOBAL data = LoadResource(hModule, rc);
+    if (data == NULL) { return TRUE; }
+
     const char* buffer = reinterpret_cast<const char*>(LockResource(data));
+    if (buffer == nullptr) { return TRUE; }
 
     Migration m;
     m.name = pt::Utils::toStdString(lpszName);
@@ -145,14 +158,23 @@ bool Database::Statement::Read()
 }
 
 Database::Database(std::shared_ptr<pt::Core::Environment> env)
-    : m_env(env)
+    : m_db(nullptr),
+    m_env(env)
 {
     fs::path dbFile = env->GetDatabaseFilePath();
     std::string convertedPath = Utils::toStdString(dbFile.wstring());
 
     BOOST_LOG_TRIVIAL(info) << "Loading PicoTorrent database from " << convertedPath;
 
-    sqlite3_open(convertedPath.c_str(), &m_db);
+    if (sqlite3_open(convertedPath.c_str(), &m_db) != SQLITE_OK)
+    {
+        BOOST_LOG_TRIVIAL(error) << "Failed to open database: " << (m_db ? sqlite3_errmsg(m_db) : "out of memory");
+        sqlite3_close(m_db);
+        m_db = nullptr; // Migrate() reports failure; the app shows an error and exits
+        return;
+    }
+
+    sqlite3_busy_timeout(m_db, 5000);
 
     Execute("PRAGMA foreign_keys = ON;");
 
@@ -179,93 +201,141 @@ Database::Database(std::shared_ptr<pt::Core::Environment> env)
 
 Database::~Database()
 {
-    sqlite3_close(m_db);
+    // _v2: do not fail (and leak) if a Statement still outlives the Database
+    if (m_db != nullptr) { sqlite3_close_v2(m_db); }
 }
 
 void Database::Execute(std::string const& sql)
 {
+    if (m_db == nullptr) { return; }
+
     auto stmt = CreateStatement(sql);
     stmt->Execute();
 }
 
 bool Database::Migrate()
 {
-    // create migration_history table
-    const char* migrationHistory = "create table if not exists migration_history ("
-            "id integer primary key,"
-            "name text not null unique"
-        ");";
-
-    Execute(migrationHistory);
-
-    std::vector<Migration> migrations;
-
-    EnumResourceNames(
-        NULL,
-        TEXT("DBMIGRATION"),
-        &EnumMigrations,
-        reinterpret_cast<LONG_PTR>(&migrations));
-
-    BOOST_LOG_TRIVIAL(info) << "Found " << migrations.size() << " migrations";
-
-    Execute("BEGIN TRANSACTION;");
-
-    for (Migration const& m : migrations)
+    if (m_db == nullptr)
     {
-        if (MigrationExists(m.name))
-        {
-            continue;
-        }
-
-        const char* sql = m.sql.c_str();
-        sqlite3_stmt* statement = nullptr;
-
-        // Use raw sqlite code here to support multiple statements in one migration.
-        do {
-            if (sqlite3_prepare_v2(
-                m_db,
-                sql,
-                -1,
-                &statement,
-                &sql) != SQLITE_OK)
-            {
-                BOOST_LOG_TRIVIAL(error) << "Failed to prepare migration " << m.name << " (" << sqlite3_errmsg(m_db) << ")";
-                return false;
-            }
-
-            if (statement == nullptr)
-            {
-                break;
-            }
-
-            int stepResult = sqlite3_step(statement);
-
-            if (stepResult != SQLITE_OK && stepResult != SQLITE_DONE)
-            {
-                BOOST_LOG_TRIVIAL(error) << "Failed to step/execute migration " << m.name << " (" << sqlite3_errmsg(m_db) << ")";
-                return false;
-            }
-
-            sqlite3_finalize(statement);
-        } while (sql && sql[0] != '\0');
-
-        auto stmt = CreateStatement("insert into migration_history (name) values (?);");
-        stmt->Bind(1, m.name.c_str());
-        stmt->Execute();
-
-        BOOST_LOG_TRIVIAL(info) << "Migration " << m.name << " applied";
+        return false;
     }
 
-    Execute("COMMIT;");
+    try
+    {
+        // create migration_history table
+        const char* migrationHistory = "create table if not exists migration_history ("
+                "id integer primary key,"
+                "name text not null unique"
+            ");";
 
-    return true;
+        Execute(migrationHistory);
+
+        std::vector<Migration> migrations;
+
+        EnumResourceNames(
+            NULL,
+            TEXT("DBMIGRATION"),
+            &EnumMigrations,
+            reinterpret_cast<LONG_PTR>(&migrations));
+
+        // Names are timestamps (yyyymmddhhmmss_...). Do not depend on the order
+        // in which the resource enumeration happens to return them.
+        std::sort(
+            migrations.begin(),
+            migrations.end(),
+            [](Migration const& a, Migration const& b) { return a.name < b.name; });
+
+        BOOST_LOG_TRIVIAL(info) << "Found " << migrations.size() << " migrations";
+
+        sqlite3_exec(m_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr);
+
+        for (Migration const& m : migrations)
+        {
+            if (MigrationExists(m.name))
+            {
+                continue;
+            }
+
+            const char* sql = m.sql.c_str();
+            bool failed = false;
+
+            // Use raw sqlite code here to support multiple statements in one migration.
+            do {
+                sqlite3_stmt* statement = nullptr;
+
+                if (sqlite3_prepare_v2(
+                    m_db,
+                    sql,
+                    -1,
+                    &statement,
+                    &sql) != SQLITE_OK)
+                {
+                    BOOST_LOG_TRIVIAL(error) << "Failed to prepare migration " << m.name << " (" << sqlite3_errmsg(m_db) << ")";
+                    failed = true;
+                    break;
+                }
+
+                if (statement == nullptr)
+                {
+                    break;
+                }
+
+                int stepResult = sqlite3_step(statement);
+                sqlite3_finalize(statement);
+
+                if (stepResult != SQLITE_ROW && stepResult != SQLITE_DONE)
+                {
+                    BOOST_LOG_TRIVIAL(error) << "Failed to step/execute migration " << m.name << " (" << sqlite3_errmsg(m_db) << ")";
+                    failed = true;
+                    break;
+                }
+            } while (sql && sql[0] != '\0');
+
+            if (failed)
+            {
+                sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+                return false;
+            }
+
+            auto stmt = CreateStatement("insert into migration_history (name) values (?);");
+            stmt->Bind(1, m.name);
+
+            if (!stmt->Execute())
+            {
+                sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+                return false;
+            }
+
+            BOOST_LOG_TRIVIAL(info) << "Migration " << m.name << " applied";
+        }
+
+        if (sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK)
+        {
+            BOOST_LOG_TRIVIAL(error) << "Failed to commit migrations: " << sqlite3_errmsg(m_db);
+            sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+            return false;
+        }
+
+        return true;
+    }
+    catch (std::exception const& ex)
+    {
+        BOOST_LOG_TRIVIAL(error) << "Migration failed: " << ex.what();
+        sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return false;
+    }
 }
 
 std::shared_ptr<Database::Statement> Database::CreateStatement(std::string const& sql)
 {
-    sqlite3_stmt* stmt;
+    if (m_db == nullptr)
+    {
+        throw std::runtime_error("database is not open");
+    }
 
-    if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_ERROR)
+    sqlite3_stmt* stmt = nullptr;
+
+    if (sqlite3_prepare_v2(m_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK)
     {
         const char* err = sqlite3_errmsg(m_db);
         BOOST_LOG_TRIVIAL(error) << "failed to execute SQL statement: " << err;
@@ -279,7 +349,10 @@ void Database::GetKnownFolderPath(sqlite3_context* ctx, int argc, sqlite3_value*
 {
     if (argc > 0)
     {
-        std::string folderId((const char*)sqlite3_value_text(argv[0]));
+        const unsigned char* arg = sqlite3_value_text(argv[0]);
+        if (arg == nullptr) { return; }
+
+        std::string folderId(reinterpret_cast<const char*>(arg));
         KNOWNFOLDERID fid = { 0 };
 
         if (folderId == "FOLDERID_Downloads")
@@ -291,7 +364,7 @@ void Database::GetKnownFolderPath(sqlite3_context* ctx, int argc, sqlite3_value*
             return;
         }
 
-        PWSTR result;
+        PWSTR result = nullptr;
         HRESULT hr = SHGetKnownFolderPath(fid, 0, nullptr, &result);
 
         if (SUCCEEDED(hr))
@@ -299,6 +372,8 @@ void Database::GetKnownFolderPath(sqlite3_context* ctx, int argc, sqlite3_value*
             std::string res = Utils::toStdString(result);
             sqlite3_result_text(ctx, res.c_str(), -1, SQLITE_TRANSIENT);
         }
+
+        CoTaskMemFree(result); // must be freed whether or not the call succeeded
     }
 }
 

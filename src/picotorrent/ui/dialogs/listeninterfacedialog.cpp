@@ -92,7 +92,8 @@ ListenInterfaceDialog::ListenInterfaceDialog(wxWindow* parent, wxWindowID id, st
         wxEVT_TEXT,
         [this, ok](wxCommandEvent&)
         {
-            ok->Enable(!m_port->GetValue().IsEmpty());
+            long port = 0;
+            ok->Enable(m_port->GetValue().ToLong(&port) && port > 0 && port <= 65535);
         });
 }
 
@@ -102,13 +103,18 @@ ListenInterfaceDialog::~ListenInterfaceDialog()
 
 std::string ListenInterfaceDialog::GetAddress()
 {
-    auto na = static_cast<ClientData<NetworkAdapter>*>(m_adapters->GetClientObject(m_adapters->GetSelection()));
-    return na->GetValue().address;
+    int selection = m_adapters->GetSelection();
+    if (selection == wxNOT_FOUND) { return "0.0.0.0"; }
+
+    auto na = static_cast<ClientData<NetworkAdapter>*>(m_adapters->GetClientObject(selection));
+    return na != nullptr ? na->GetValue().address : std::string("0.0.0.0");
 }
 
 int ListenInterfaceDialog::GetPort()
 {
-    return std::atoi(m_port->GetValue().c_str());
+    long port = 0;
+    if (!m_port->GetValue().ToLong(&port) || port < 1 || port > 65535) { return 6881; }
+    return static_cast<int>(port);
 }
 
 void ListenInterfaceDialog::LoadAdapters()

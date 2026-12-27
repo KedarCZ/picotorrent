@@ -6,6 +6,7 @@
 #include <wx/ipc.h>
 #include <wx/persist.h>
 #include <wx/snglinst.h>
+#include <wx/sysopt.h>
 #include <wx/taskbarbutton.h>
 
 #include "api/libpico_impl.hpp"
@@ -22,8 +23,7 @@ using json = nlohmann::json;
 using pt::Application;
 
 Application::Application()
-    : wxApp(),
-    m_singleInstance(std::make_unique<wxSingleInstanceChecker>("584c8e47-d8a5-4e52-9165-c0650a85723a"))
+    : wxApp()
 {
     SetProcessDPIAware();
 }
@@ -63,7 +63,11 @@ bool Application::OnCmdLineParsed(wxCmdLineParser& parser)
         }
         else
         {
-            m_options.files.push_back(std::filesystem::absolute(arg).string());
+            // Work with the wide string so non-ASCII paths survive, then store UTF-8
+            // (HandleParams converts back with Utils::toStdWString).
+            std::filesystem::path abs = std::filesystem::absolute(
+                std::filesystem::path(parser.GetParam(i).ToStdWstring()));
+            m_options.files.push_back(Utils::toStdString(abs.wstring()));
         }
     }
 
@@ -74,10 +78,18 @@ bool Application::OnInit()
 {
     if (!wxApp::OnInit()) { return false; }
 
+    // Scrolling the torrent list lags with WS_EX_COMPOSITED (default in newer wxWidgets).
+    // Must be set before any window is created.
+    wxSystemOptions::SetOption("msw.window.no-composited", 1);
+
     if (m_options.pid > 0)
     {
         WaitForPreviousInstance(m_options.pid);
     }
+
+    // Create the checker only after the previous instance has exited. It remembers
+    // at construction time whether another instance was running.
+    m_singleInstance = std::make_unique<wxSingleInstanceChecker>("584c8e47-d8a5-4e52-9165-c0650a85723a");
 
     if (m_singleInstance->IsAnotherRunning())
     {
@@ -112,7 +124,9 @@ bool Application::OnInit()
     // Load theme
     if (cfg->IsDarkMode())
     {
-        wxApp::MSWEnableDarkMode();
+        // DarkMode_Always: IsDarkMode() is also true when the user picked "Dark"
+        // while Windows itself uses the light theme.
+        wxApp::MSWEnableDarkMode(wxApp::DarkMode_Always);
     }
 
     // Load plugins
@@ -120,12 +134,12 @@ bool Application::OnInit()
     {
         if (p.path().extension() != ".dll") { continue; }
 
-        auto const& filename = p.path().filename().string();
+        auto const filename = p.path().filename().wstring();
 
         if (filename.size() < 6) { continue; }
-        if (filename.substr(0, 6) != "Plugin") { continue; }
+        if (filename.substr(0, 6) != L"Plugin") { continue; }
 
-        BOOST_LOG_TRIVIAL(info) << "Loading plugin from " << p.path();
+        BOOST_LOG_TRIVIAL(info) << "Loading plugin from " << Utils::toStdString(p.path().wstring());
 
         auto plugin = API::IPlugin::Load(p, env.get(), cfg.get());
 
@@ -146,13 +160,15 @@ bool Application::OnInit()
         m_plugins.end(),
         [mainFrame](auto plugin) { plugin->EmitEvent(libpico_event_mainwnd_created, mainFrame); });
 
-    auto windowState = static_cast<pt::Core::Configuration::WindowState>(cfg->Get<int>("start_position").value());
+    auto windowState = static_cast<pt::Core::Configuration::WindowState>(
+        cfg->Get<int>("start_position").value_or(static_cast<int>(pt::Core::Configuration::WindowState::Normal)));
 
     switch (windowState)
     {
     case pt::Core::Configuration::WindowState::Hidden:
         // Only valid if we have a notify icon
-        if (cfg->Get<bool>("show_in_notification_area").value())
+        if (cfg->Get<bool>("show_in_notification_area").value_or(true)
+            && mainFrame->MSWGetTaskBarButton() != nullptr)
         {
             mainFrame->MSWGetTaskBarButton()->Hide();
         }
@@ -206,6 +222,8 @@ void Application::ActivateOtherInstance()
     j["silent"] = m_options.silent;
     j["save_path"] = m_options.save_path;
 
+    // never throw on stray non-UTF-8 bytes in a command line argument
+
     wxClient client;
     auto conn = client.MakeConnection(
         "localhost",
@@ -214,7 +232,7 @@ void Application::ActivateOtherInstance()
 
     if (conn)
     {
-        conn->Execute(j.dump());
+        conn->Execute(j.dump(-1, ' ', false, json::error_handler_t::replace));
         conn->Disconnect();
     }
 }
@@ -223,6 +241,6 @@ void Application::WaitForPreviousInstance(long pid)
 {
     HANDLE hProc = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (hProc == NULL) { return; }
-    WaitForSingleObject(hProc, 10000);
+    WaitForSingleObject(hProc, 90000); // shutdown may take up to 60 s
     CloseHandle(hProc);
 }

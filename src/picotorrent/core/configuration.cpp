@@ -93,7 +93,8 @@ std::optional<Configuration::Filter> Configuration::GetFilterById(int id)
     auto stmt = m_db->CreateStatement("select id, name, filter from filter where id = $1");
     stmt->Bind(1, id);
 
-    if (stmt->Execute())
+    // Read() is true only if a row was returned; Execute() is also true for "no rows"
+    if (stmt->Read())
     {
         Filter f;
         f.id = stmt->GetInt(0);
@@ -237,7 +238,10 @@ bool Configuration::IsSystemDarkMode()
 
 bool Configuration::IsDarkMode()
 {
-    return Configuration::Get<std::string>("theme_id").value_or("system") == "light"
-        ? false
-        : Configuration::IsSystemDarkMode();
+    auto theme = Configuration::Get<std::string>("theme_id").value_or("system");
+
+    if (theme == "dark") { return true; }
+    if (theme == "light") { return false; }
+
+    return Configuration::IsSystemDarkMode();
 }

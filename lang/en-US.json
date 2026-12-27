@@ -229,6 +229,7 @@
     "torrent_file_s": "Torrent file(s)",
     "exported_magnet_link_s": "Exported magnet link(s)",
     "theme": "Theme",
+    "dark_theme": "Dark",
     "light_theme": "Light",
     "follow_system_theme": "System"
 }

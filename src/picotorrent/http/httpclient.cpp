@@ -8,14 +8,14 @@ struct State
 {
     ~State()
     {
-        WinHttpCloseHandle(hRequest);
-        WinHttpCloseHandle(hConnect);
+        if (hRequest != NULL) { WinHttpCloseHandle(hRequest); }
+        if (hConnect != NULL) { WinHttpCloseHandle(hConnect); }
     }
 
     pt::Http::HttpClient* client;
     std::function<void(int, std::string const&)> callback;
-    HINTERNET hConnect;
-    HINTERNET hRequest;
+    HINTERNET hConnect = NULL;
+    HINTERNET hRequest = NULL;
     std::stringstream response;
     DWORD dataSize = 0;
     DWORD totalSize = 0;
@@ -62,35 +62,58 @@ void HttpClient::Get(wxString const& url, std::function<void(int, std::string co
     uc.dwHostNameLength = DWORD(-1);
     uc.dwUrlPathLength = DWORD(-1);
     uc.dwExtraInfoLength = DWORD(-1);
-    WinHttpCrackUrl(url.wc_str(), static_cast<DWORD>(url.size()), 0, &uc);
+    auto state = new State();
+    state->callback = callback;
+    state->client = this;
+
+    // Any failure below is reported through the normal callback path (status 0)
+    // instead of silently never calling back and leaking the state.
+    auto fail = [this, state]()
+    {
+        wxCommandEvent evt(ptEVT_HTTP_RESPONSE);
+        evt.SetClientData(state);
+        wxPostEvent(this, evt);
+    };
+
+    if (m_session == NULL
+        || !WinHttpCrackUrl(url.wc_str(), static_cast<DWORD>(url.size()), 0, &uc)
+        || uc.lpszHostName == nullptr
+        || uc.lpszScheme == nullptr)
+    {
+        fail();
+        return;
+    }
 
     std::wstring scheme(uc.lpszScheme, uc.dwSchemeLength);
     bool secure = scheme == L"https";
 
     std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
-    HINTERNET hConnect = WinHttpConnect(m_session, host.c_str(), uc.nPort, NULL);
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", uc.lpszUrlPath, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0);
+    state->hConnect = WinHttpConnect(m_session, host.c_str(), uc.nPort, NULL);
 
-    auto state = new State();
-    state->callback = callback;
-    state->client = this;
-    state->hConnect = hConnect;
-    state->hRequest = hRequest;
+    if (state->hConnect != NULL)
+    {
+        state->hRequest = WinHttpOpenRequest(state->hConnect, L"GET", uc.lpszUrlPath, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0);
+    }
 
-    WinHttpSendRequest(
-        hRequest,
-        WINHTTP_NO_ADDITIONAL_HEADERS,
-        NULL,
-        WINHTTP_NO_REQUEST_DATA,
-        0,
-        0,
-        reinterpret_cast<DWORD_PTR>(state));
+    if (state->hRequest == NULL
+        || !WinHttpSendRequest(
+            state->hRequest,
+            WINHTTP_NO_ADDITIONAL_HEADERS,
+            0,
+            WINHTTP_NO_REQUEST_DATA,
+            0,
+            0,
+            reinterpret_cast<DWORD_PTR>(state)))
+    {
+        fail();
+    }
 }
 
 std::wstring HttpClient::ReadHeader(HINTERNET hRequest, DWORD dwHeader)
 {
-    DWORD bufLen;
+    DWORD bufLen = 0; // size in BYTES
 
+    // First call only reports the required size (and fails with ERROR_INSUFFICIENT_BUFFER)
     WinHttpQueryHeaders(
         hRequest,
         dwHeader,
@@ -99,16 +122,25 @@ std::wstring HttpClient::ReadHeader(HINTERNET hRequest, DWORD dwHeader)
         &bufLen,
         WINHTTP_NO_HEADER_INDEX);
 
-    std::wstring res(L"\0", bufLen);
+    if (bufLen == 0)
+    {
+        return std::wstring();
+    }
 
-    WinHttpQueryHeaders(
+    std::wstring res(bufLen / sizeof(wchar_t), L'\0');
+
+    if (!WinHttpQueryHeaders(
         hRequest,
         dwHeader,
         WINHTTP_HEADER_NAME_BY_INDEX,
         &res[0],
         &bufLen,
-        WINHTTP_NO_HEADER_INDEX);
+        WINHTTP_NO_HEADER_INDEX))
+    {
+        return std::wstring();
+    }
 
+    res.resize(bufLen / sizeof(wchar_t)); // drop the terminator / unused space
     return res;
 }
 
@@ -143,23 +175,53 @@ void HttpClient::StatusCallbackProxy(HINTERNET, DWORD_PTR dwContext, DWORD dwInt
     case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
     {
         std::wstring status_str = ReadHeader(state->hRequest, WINHTTP_QUERY_STATUS_CODE);
-        state->statusCode = std::stoi(status_str);
+
+        try { state->statusCode = std::stoi(status_str); }
+        catch (std::exception const&) { state->statusCode = 0; }
+
         WinHttpQueryDataAvailable(state->hRequest, NULL);
         break;
     }
 
     case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
     {
+        char* buf = static_cast<char*>(lpStatusInformation);
+
         if (dwStatusInformationLength != 0)
         {
-            char* buf = static_cast<char*>(lpStatusInformation);
             state->response << std::string(buf, dwStatusInformationLength);
-            delete[] buf;
+            state->totalSize += dwStatusInformationLength;
+        }
 
-            state->totalSize += state->dataSize;
+        delete[] buf;
 
+        // Cap the body so a misbehaving server cannot exhaust memory
+        const DWORD maxResponseSize = 8 * 1024 * 1024;
+
+        if (dwStatusInformationLength != 0 && state->totalSize <= maxResponseSize)
+        {
             WinHttpQueryDataAvailable(state->hRequest, NULL);
         }
+        else
+        {
+            if (state->totalSize > maxResponseSize) { state->statusCode = 0; }
+
+            wxCommandEvent evt(ptEVT_HTTP_RESPONSE);
+            evt.SetClientData(state);
+            wxPostEvent(state->client, evt);
+        }
+        break;
+    }
+
+    case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+    {
+        // DNS failure, offline, TLS error, ... Without this the request would
+        // never complete and State plus both handles would leak.
+        state->statusCode = 0;
+
+        wxCommandEvent evt(ptEVT_HTTP_RESPONSE);
+        evt.SetClientData(state);
+        wxPostEvent(state->client, evt);
         break;
     }
 
