@@ -1,5 +1,34 @@
 # PicoTorrent
 
+## About this fork
+
+Unofficial fork of PicoTorrent with the following changes:
+
+- "Last upload" / "Last download" no longer show "-" after a Windows restart
+- No lag or flickering when scrolling the torrent list
+- Restarting after a settings change no longer fails
+- New "Dark" theme option
+- Various crash, memory-safety and input validation fixes
+
+## Building
+
+Requirements: Visual Studio 2022 (or Build Tools) with the C++ desktop workload,
+the MSVC v14.38 toolset, .NET SDK 8 and Git.
+
+Run in "Developer Command Prompt for VS 2022":
+
+```
+git clone --recursive https://github.com/KedarCZ/picotorrent
+cd picotorrent
+git -C vendor/wx apply ../../patches/wx.patch
+git -C vendor/vcpkg apply ../../patches/vcpkg.patch
+vendor\vcpkg\bootstrap-vcpkg.bat
+dotnet tool restore
+dotnet cake --platform=x64 --configuration=Release
+```
+
+The binaries are in `build-x64\Release`.
+
 ![CI](https://github.com/picotorrent/picotorrent/workflows/CI/badge.svg)
 [![Discord](https://img.shields.io/discord/759537913205227580)](https://discord.gg/tV3dFrv)
 
