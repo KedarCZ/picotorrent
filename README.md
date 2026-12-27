@@ -12,8 +12,11 @@ Unofficial fork of PicoTorrent with the following changes:
 
 ## Building
 
-Requirements: Visual Studio 2022 (or Build Tools) with the C++ desktop workload,
-the MSVC v14.38 toolset, .NET SDK 8 and Git.
+Requirements: 
+- Visual Studio 2022 (or Build Tools) with the C++ desktop workload
+- MSVC v14.38 toolset
+- .NET SDK 8 
+- Git
 
 Run in "Developer Command Prompt for VS 2022":
 
@@ -26,6 +29,8 @@ vendor\vcpkg\bootstrap-vcpkg.bat
 dotnet tool restore
 dotnet cake --platform=x64 --configuration=Release
 ```
+
+OG README:
 
 The binaries are in `build-x64\Release`.
 
